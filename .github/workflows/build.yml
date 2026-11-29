@@ -75,16 +75,32 @@ jobs:
                   raise SystemExit('Refusing a non-empty customization value')
           PY
 
+      - name: Tune native build parallelism
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openminis-src"
+          sysctl -n hw.ncpu hw.memsize || true
+          ulimit -a || true
+          # deps/build_ffmpeg.sh parallelises on hw.ncpu; cap it so the small runner
+          # does not run out of memory. This edits the disposable CI checkout only.
+          /usr/bin/sed -i '' 's/make -j\$(sysctl -n hw.ncpu)/make -j2/' deps/build_ffmpeg.sh
+          grep -n 'make -j' deps/build_ffmpeg.sh
+          git diff deps/build_ffmpeg.sh | tee "$OUT/ci-ffmpeg-parallelism.diff"
+
       - name: Build full native dependency set
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/openminis-src"
-          ./deps/build_lame.sh
-          ./deps/build_ffmpeg.sh
-          ./deps/build_ish.sh
-          ./deps/prepare_alpine_rootfs.sh
-          ./deps/build_rclone_ios.sh
+          (
+            set -e
+            ./deps/build_lame.sh
+            ./deps/build_ffmpeg.sh
+            ./deps/build_ish.sh
+            ./deps/prepare_alpine_rootfs.sh
+            ./deps/build_rclone_ios.sh
+          ) 2>&1 | tee "$OUT/deps-build.log"
           test -s deps/lame-build/lib/libmp3lame.a
           test -d deps/frameworks/Rclone.xcframework
           test -s deps/resources/alpine-rootfs.zip
@@ -95,6 +111,21 @@ jobs:
           test -s deps/libs/libish_aot.a
           find deps/frameworks -name '*.xcframework' -prune -print | sort | tee "$OUT/native-frameworks.txt"
           test "$(find deps/frameworks -name '*.xcframework' -prune -print | wc -l | tr -d ' ')" -ge 7
+
+      - name: Collect native build diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/openminis-src" || exit 0
+          {
+            sysctl -n hw.memsize hw.ncpu || true
+            vm_stat | head -15 || true
+            ulimit -a || true
+            find . -name '*.metallib' -o -name '*.metal.air' | head -20 || true
+            ls -lh libavfilter/metal 2>/dev/null || true
+            ls -lh ffbuild 2>/dev/null || true
+          } | tee -a "$OUT/deps-diagnostics.txt" || true
+          tail -200 "$OUT/deps-build.log" || true
 
       - name: Resolve Swift packages
         shell: bash
