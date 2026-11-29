@@ -1,0 +1,206 @@
+name: Build unsigned OpenMinis IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openminis-phone-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Standard GitHub-hosted macOS 26 ARM64 runner; public-repository compute is free.
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      SOURCE_REPO: OpenMinis/OpenMinis
+      SOURCE_COMMIT: 1a71df0f381cefde80bf912b723de6f9831bc177
+      OUT: ${{ github.workspace }}/ci-output
+    steps:
+      - name: Checkout pinned upstream source and recursive submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/openminis-src"
+          git -C "$RUNNER_TEMP/openminis-src" init
+          git -C "$RUNNER_TEMP/openminis-src" remote add origin "https://github.com/${SOURCE_REPO}.git"
+          git -C "$RUNNER_TEMP/openminis-src" fetch --no-tags --depth=1 origin "$SOURCE_COMMIT"
+          git -C "$RUNNER_TEMP/openminis-src" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/openminis-src" rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git -C "$RUNNER_TEMP/openminis-src" submodule sync --recursive
+          git -C "$RUNNER_TEMP/openminis-src" submodule update --init --recursive
+          git -C "$RUNNER_TEMP/openminis-src" submodule status --recursive | tee "$RUNNER_TEMP/submodules.txt"
+          mkdir -p "$OUT"
+          {
+            echo "source_repo=$SOURCE_REPO"
+            echo "source_commit=$SOURCE_COMMIT"
+            echo "runner_os=$(sw_vers -productVersion)"
+            echo "runner_arch=$(uname -m)"
+            echo "xcode_path=$(xcode-select -p)"
+            xcodebuild -version
+            echo "iphoneos_sdk=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "go=$(go version 2>/dev/null || true)"
+          } | tee "$OUT/BUILD-PROVENANCE.txt"
+          cat "$RUNNER_TEMP/submodules.txt" >> "$OUT/BUILD-PROVENANCE.txt"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install meson ninja llvm libarchive pkgconf go
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          go version
+          go mod download -C "$RUNNER_TEMP/openminis-src/deps/rclone-mobile"
+          xcrun --sdk iphoneos metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          xcrun --sdk iphoneos metal --version
+
+      - name: Prepare empty non-secret build customization
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openminis-src"
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example src/ios/Configs/ProviderCustomization.xcconfig
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/ios/Configs/ProviderCustomization.xcconfig')
+          for line in p.read_text().splitlines():
+              if line.strip().startswith('ANTHROPIC_OAUTH_IDENTIFIER_PROMPT') and line.split('=', 1)[1].strip():
+                  raise SystemExit('Refusing a non-empty customization value')
+          PY
+
+      - name: Build full native dependency set
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openminis-src"
+          ./deps/build_lame.sh
+          ./deps/build_ffmpeg.sh
+          ./deps/build_ish.sh
+          ./deps/prepare_alpine_rootfs.sh
+          ./deps/build_rclone_ios.sh
+          test -s deps/lame-build/lib/libmp3lame.a
+          test -d deps/frameworks/Rclone.xcframework
+          test -s deps/resources/alpine-rootfs.zip
+          test -d deps/resources/RootfsPatch.bundle
+          test -s deps/libs/libish.a
+          test -s deps/libs/libish_emu.a
+          test -s deps/libs/libfakefs.a
+          test -s deps/libs/libish_aot.a
+          find deps/frameworks -name '*.xcframework' -prune -print | sort | tee "$OUT/native-frameworks.txt"
+          test "$(find deps/frameworks -name '*.xcframework' -prune -print | wc -l | tr -d ' ')" -ge 7
+
+      - name: Resolve Swift packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openminis-src"
+          xcodebuild -resolvePackageDependencies -project src/ios/Minis.xcodeproj -scheme Minis -derivedDataPath "$OUT/DerivedData"
+          find src/ios/Minis.xcodeproj -name Package.resolved -type f -print -exec cp {} "$OUT/Package.resolved" \; -quit
+          if [ -f "$OUT/Package.resolved" ]; then
+            shasum -a 256 "$OUT/Package.resolved" | tee -a "$OUT/BUILD-PROVENANCE.txt"
+          else
+            echo 'Package.resolved not found after resolution' >&2
+            exit 1
+          fi
+
+      - name: Archive for generic iOS device without provisioning
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openminis-src"
+          xcodebuild \
+            -project src/ios/Minis.xcodeproj \
+            -scheme Minis \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$OUT/DerivedData" \
+            -archivePath "$OUT/Minis.xcarchive" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            archive 2>&1 | tee "$OUT/xcodebuild-archive.log"
+          APP="$OUT/Minis.xcarchive/Products/Applications/Minis.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          for ext in MinisShare AgentWidgetExtension MinisFileProvider; do
+            test -d "$APP/PlugIns/$ext.appex" || { echo "Missing extension: $ext"; exit 1; }
+          done
+          test -s "$APP/alpine-rootfs.zip"
+          test -d "$APP/Frameworks/RealTimeCutVADCXXLibrary.framework"
+          test -d "$APP/Frameworks/FFmpeg.framework"
+          mkdir -p "$OUT/Payload"
+          ditto "$APP" "$OUT/Payload/Minis.app"
+          /usr/bin/zip -qry "$OUT/Minis-unsigned.ipa" "$OUT/Payload"
+          test -s "$OUT/Minis-unsigned.ipa"
+          shasum -a 256 "$OUT/Minis-unsigned.ipa" | tee "$OUT/Minis-unsigned.ipa.sha256"
+          echo "ipa_bytes=$(stat -f%z "$OUT/Minis-unsigned.ipa")" | tee -a "$OUT/BUILD-PROVENANCE.txt"
+
+      - name: Publish unsigned IPA as a public release asset
+        if: success()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_SOURCE_COMMIT: 1a71df0f381cefde80bf912b723de6f9831bc177
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, http.client, json, os, pathlib, urllib.parse, urllib.request
+          token = os.environ['GITHUB_TOKEN']
+          repo = os.environ['GITHUB_REPOSITORY']
+          run_number = os.environ['GITHUB_RUN_NUMBER']
+          ipa = pathlib.Path(os.environ['OUT']) / 'Minis-unsigned.ipa'
+          sha_file = pathlib.Path(os.environ['OUT']) / 'Minis-unsigned.ipa.sha256'
+          provenance = pathlib.Path(os.environ['OUT']) / 'BUILD-PROVENANCE.txt'
+          digest = hashlib.sha256()
+          with ipa.open('rb') as f:
+              for block in iter(lambda: f.read(1024 * 1024), b''):
+                  digest.update(block)
+          digest = digest.hexdigest()
+          tag = 'phone-build-' + run_number
+          headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'User-Agent': 'OpenMinis-Phone-Build'}
+          payload = {'tag_name': tag, 'target_commitish': 'main', 'name': 'Unsigned OpenMinis IPA #' + run_number, 'body': 'Unsigned IPA built from upstream commit ' + os.environ['GITHUB_SOURCE_COMMIT'] + '.\nSHA-256: ' + digest + '\nNo personal signing credentials or user configuration were used.', 'draft': False, 'prerelease': True, 'make_latest': 'false'}
+          req = urllib.request.Request('https://api.github.com/repos/' + repo + '/releases', data=json.dumps(payload).encode(), headers={**headers, 'Content-Type': 'application/json'}, method='POST')
+          with urllib.request.urlopen(req, timeout=30) as response:
+              release = json.load(response)
+          def upload(path):
+              url = release['upload_url'].split('{',1)[0] + '?name=' + urllib.parse.quote(path.name)
+              parsed = urllib.parse.urlsplit(url)
+              conn = http.client.HTTPSConnection(parsed.netloc, timeout=180)
+              size = path.stat().st_size
+              conn.putrequest('POST', parsed.path + '?' + parsed.query)
+              conn.putheader('Authorization', 'Bearer ' + token)
+              conn.putheader('Accept', 'application/vnd.github+json')
+              conn.putheader('Content-Type', 'application/octet-stream')
+              conn.putheader('Content-Length', str(size))
+              conn.putheader('User-Agent', 'OpenMinis-Phone-Build')
+              conn.endheaders()
+              with path.open('rb') as f:
+                  while True:
+                      block = f.read(1024 * 1024)
+                      if not block: break
+                      conn.send(block)
+              response = conn.getresponse()
+              body = response.read()
+              if response.status not in (200, 201):
+                  raise RuntimeError('release asset upload failed; HTTP ' + str(response.status))
+              meta = json.loads(body)
+              print('uploaded_asset=' + meta['name'] + ' bytes=' + str(meta['size']))
+              conn.close()
+          upload(ipa)
+          upload(sha_file)
+          upload(provenance)
+          print('release_url=' + release['html_url'])
+          print('ipa_sha256=' + digest)
+          PY
