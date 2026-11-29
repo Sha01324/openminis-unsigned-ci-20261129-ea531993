@@ -18,6 +18,8 @@ jobs:
     env:
       SOURCE_REPO: OpenMinis/OpenMinis
       SOURCE_COMMIT: 1a71df0f381cefde80bf912b723de6f9831bc177
+      # Match the pinned rclone/Tailscale module; do not inherit Homebrew's newest Go.
+      GOTOOLCHAIN: go1.25.5
       OUT: ${{ github.workspace }}/ci-output
     steps:
       - name: Checkout pinned upstream source and recursive submodules
@@ -58,6 +60,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig" >> "$GITHUB_ENV"
           # Each target script sets its own SDK; never export iPhoneOS SDKROOT to host tools.
           go version
+          test "$(go env GOVERSION)" = go1.25.5
           go mod download -C "$RUNNER_TEMP/openminis-src/deps/rclone-mobile"
           xcrun --sdk iphoneos metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           xcrun --sdk iphoneos metal --version
