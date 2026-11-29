@@ -52,10 +52,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install meson ninja llvm libarchive pkgconf go
+          brew install meson ninja llvm lld libarchive pkgconf go
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          # Each target script sets its own SDK; never export iPhoneOS SDKROOT to host tools.
           go version
           go mod download -C "$RUNNER_TEMP/openminis-src/deps/rclone-mobile"
           xcrun --sdk iphoneos metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
@@ -75,18 +76,41 @@ jobs:
                   raise SystemExit('Refusing a non-empty customization value')
           PY
 
-      - name: Tune native build parallelism
+      - name: Verify host SDK isolation and instrument FFmpeg
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/openminis-src"
-          sysctl -n hw.ncpu hw.memsize || true
-          ulimit -a || true
-          # deps/build_ffmpeg.sh parallelises on hw.ncpu; cap it so the small runner
-          # does not run out of memory. This edits the disposable CI checkout only.
-          /usr/bin/sed -i '' 's/make -j\$(sysctl -n hw.ncpu)/make -j2/' deps/build_ffmpeg.sh
-          grep -n 'make -j' deps/build_ffmpeg.sh
-          git diff deps/build_ffmpeg.sh | tee "$OUT/ci-ffmpeg-parallelism.diff"
+          sysctl -n hw.ncpu hw.memsize
+          printf 'int main(void) { return 0; }\n' > "$OUT/host-probe.c"
+          # Reproduce the previous workflow's SDK environment on a harmless host program.
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)" /usr/bin/gcc "$OUT/host-probe.c" -o "$OUT/host-probe-iphoneos"
+          xcrun vtool -show-build "$OUT/host-probe-iphoneos"
+          set +e
+          "$OUT/host-probe-iphoneos"
+          contaminated_status=$?
+          set -e
+          echo "iphoneos_host_probe_exit=$contaminated_status" | tee "$OUT/host-sdk-probe.txt"
+          env -u SDKROOT /usr/bin/gcc "$OUT/host-probe.c" -o "$OUT/host-probe-macos"
+          xcrun vtool -show-build "$OUT/host-probe-macos"
+          "$OUT/host-probe-macos"
+          echo 'macos_host_probe_exit=0' | tee -a "$OUT/host-sdk-probe.txt"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('deps/build_ffmpeg.sh')
+          text = p.read_text()
+          old = '    make -j$(sysctl -n hw.ncpu)'
+          assert text.count(old) == 1
+          replacement = '''    make V=1 ffbuild/bin2c
+              xcrun vtool -show-build ffbuild/bin2c
+              printf 'OpenMinis host tool probe' > "$OUT/bin2c-input.txt"
+              ffbuild/bin2c "$OUT/bin2c-input.txt" "$OUT/bin2c-probe.c" ci_bin2c_probe
+              test -s "$OUT/bin2c-probe.c"
+              echo 'bin2c_host_execution=PASS'
+              make -j2'''
+          p.write_text(text.replace(old, replacement))
+          PY
+          git diff deps/build_ffmpeg.sh | tee "$OUT/ci-ffmpeg-host-tools.diff"
 
       - name: Build full native dependency set
         shell: bash
@@ -116,16 +140,18 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          cd "$RUNNER_TEMP/openminis-src" || exit 0
+          cd "$RUNNER_TEMP/openminis-src/deps/ffmpeg-6.1.2" || exit 0
           {
             sysctl -n hw.memsize hw.ncpu || true
             vm_stat | head -15 || true
             ulimit -a || true
-            find . -name '*.metallib' -o -name '*.metal.air' | head -20 || true
-            ls -lh libavfilter/metal 2>/dev/null || true
-            ls -lh ffbuild 2>/dev/null || true
+            ls -lh libavfilter/metal ffbuild 2>/dev/null || true
+            file ffbuild/bin2c || true
+            xcrun vtool -show-build ffbuild/bin2c || true
+            codesign --verify --verbose=4 ffbuild/bin2c 2>&1 || true
+            python3 -c 'from pathlib import Path; p=Path("ffbuild/config.mak"); print("\n".join(x for x in p.read_text().splitlines() if x.startswith(("HOST", "CC=", "LD="))))' || true
           } | tee -a "$OUT/deps-diagnostics.txt" || true
-          tail -200 "$OUT/deps-build.log" || true
+          tail -120 "$OUT/deps-build.log" || true
 
       - name: Resolve Swift packages
         shell: bash
@@ -171,8 +197,19 @@ jobs:
           test -d "$APP/Frameworks/FFmpeg.framework"
           mkdir -p "$OUT/Payload"
           ditto "$APP" "$OUT/Payload/Minis.app"
-          /usr/bin/zip -qry "$OUT/Minis-unsigned.ipa" "$OUT/Payload"
+          (cd "$OUT" && /usr/bin/zip -qry Minis-unsigned.ipa Payload)
           test -s "$OUT/Minis-unsigned.ipa"
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile(os.path.join(os.environ['OUT'], 'Minis-unsigned.ipa')) as z:
+              assert z.testzip() is None, 'Corrupt IPA member'
+              names = z.namelist()
+              assert names and all(n.startswith('Payload/') for n in names), 'Invalid IPA root'
+              assert 'Payload/Minis.app/Info.plist' in names
+              for ext in ('MinisShare', 'AgentWidgetExtension', 'MinisFileProvider'):
+                  assert f'Payload/Minis.app/PlugIns/{ext}.appex/Info.plist' in names
+          print('ipa_zip_integrity_and_layout=PASS')
+          PY
           shasum -a 256 "$OUT/Minis-unsigned.ipa" | tee "$OUT/Minis-unsigned.ipa.sha256"
           echo "ipa_bytes=$(stat -f%z "$OUT/Minis-unsigned.ipa")" | tee -a "$OUT/BUILD-PROVENANCE.txt"
 
